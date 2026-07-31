@@ -113,10 +113,7 @@ import {
   runWithRequestInsightsIdentity,
 } from '../lib/trace/request-insights-identity'
 import { getTracer, SpanStatusCode } from '../lib/trace/tracer'
-import {
-  createLocalSpan,
-  withLocalSpan,
-} from '../lib/trace/local-span-recorder'
+import { traceLocalSpan } from '../lib/trace/local-span-recorder'
 import { isRequestInsightsEnabled } from '../lib/trace/request-insights'
 import { FlightRenderResult } from './flight-render-result'
 import {
@@ -134,7 +131,11 @@ import { createFlightRouterStateFromLoaderTree } from './create-flight-router-st
 import { handleAction } from './action-handler'
 import { isBailoutToCSRError } from '../../shared/lib/lazy-dynamic/bailout-to-csr'
 import { warn, error } from '../../build/output/log'
-import { appendMutableCookies } from '../web/spec-extension/adapters/request-cookies'
+import {
+  appendMutableCookies,
+  RequestCookiesAdapter,
+} from '../web/spec-extension/adapters/request-cookies'
+import { HeadersAdapter } from '../web/spec-extension/adapters/headers'
 import { createServerInsertedHTML } from './server-inserted-html'
 import { getRequiredScripts } from './required-scripts'
 import { addPathPrefix } from '../../shared/lib/router/utils/add-path-prefix'
@@ -296,7 +297,6 @@ import {
   type AdvanceableRenderStage,
 } from './staged-rendering'
 import {
-  anySegmentHasRuntimePrefetchEnabled,
   anySegmentHasPartialPrefetchingEnabled,
   isPageAllowedToBlock,
   anySegmentNeedsInstantValidationInDev,
@@ -327,7 +327,7 @@ import { ResponseCookies } from '../web/spec-extension/cookies'
 import { isInstantValidationError } from './instant-validation/instant-validation-error'
 import { createPromiseWithResolvers } from '../../shared/lib/promise-with-resolvers'
 import { RENDER_STAGES_BY_DATA_KIND } from '../dynamic-rendering-utils'
-import type { ValidationPrefetchKind } from './instant-validation/instant-validation'
+import type { StageEndTimes } from './instant-validation/instant-validation'
 import { hasNonRootStaticParams } from '../lib/params-utils'
 
 export type GetDynamicParamFromSegment = (
@@ -1039,14 +1039,12 @@ async function generateStagedDynamicFlightRenderResultNode(
 
   // Check if this route should runtime-cache its navigation. This happens when
   // Partial Prefetching is enabled for the route, either per segment (a
-  // `prefetch` of 'partial', 'unstable_eager', or 'allow-runtime') or globally
-  // (the `partialPrefetching` config), or when the `cachedNavigations:
-  // 'allow-runtime'` flag forces it for every route. If so, we piggyback on the
-  // dynamic render to fill caches and then spawn a final runtime prerender
-  // whose result stream is embedded in the RSC payload. This is gated because
-  // it adds extra server processing and increases the response payload size.
+  // `prefetch` of 'partial' or 'unstable_eager') or globally (the
+  // `partialPrefetching` config). If so, we piggyback on the dynamic render to
+  // fill caches and then spawn a final runtime prerender whose result stream
+  // is embedded in the RSC payload. This is gated because it adds extra server
+  // processing and increases the response payload size.
   if (
-    experimental.cachedNavigations === 'allow-runtime' ||
     Boolean(renderOpts.partialPrefetching) ||
     (await anySegmentHasPartialPrefetchingEnabled(loaderTree))
   ) {
@@ -1393,7 +1391,7 @@ async function generateDynamicFlightRenderResultWithStagesInDev(
 
     const prefetchMode = await getPrefetchingModeForPage(renderOpts, loaderTree)
 
-    // A client navigation into a runtime-prefetch route extends the shell
+    // A client navigation into a Partial Prefetching route extends the shell
     // through the runtime-prefetchable content: it has already settled on the
     // client (via the prefetch) by the time it navigates, so it belongs in this
     // response's shell. Everything else uses the static shell, like an initial
@@ -1412,9 +1410,7 @@ async function generateDynamicFlightRenderResultWithStagesInDev(
         // (which can have more data than the app shell)
         prefetchStage = RenderStage.ShellRuntime
       } else {
-        prefetchStage = (await anySegmentHasRuntimePrefetchEnabled(loaderTree))
-          ? RenderStage.Runtime
-          : RenderStage.Static
+        prefetchStage = RenderStage.Static
       }
     }
 
@@ -1653,9 +1649,12 @@ async function prospectiveRuntimeServerPrerender(
     // No stage sequencing needed for prospective renders.
     stagedRendering: null,
     isSessionShell: isShellPrefetch,
-    // These are not present in regular prerenders, but allowed in a runtime prerender.
-    headers,
-    cookies,
+    // These are not present in regular prerenders, but allowed in a runtime
+    // prerender.
+    // Any cache keyed on headers() or cookies() needs to be invalidated.
+    // Otherwise some Next.js API semantics leak across render passes.
+    headers: HeadersAdapter.fresh(headers),
+    cookies: RequestCookiesAdapter.fresh(cookies),
     draftMode,
   }
 
@@ -1829,9 +1828,10 @@ async function finalRuntimeServerPrerender(
     varyParamsAccumulator,
     stagedRendering: finalStageController,
     isSessionShell: mode.type === 'session-shell-only',
-    // These are not present in regular prerenders, but allowed in a runtime prerender.
-    headers,
-    cookies,
+    // These are not present in regular prerenders, but allowed in a runtime
+    // prerender.
+    headers: HeadersAdapter.fresh(headers),
+    cookies: RequestCookiesAdapter.fresh(cookies),
     draftMode,
   }
 
@@ -3290,7 +3290,6 @@ async function renderToStream(
     page,
     reactMaxHeadersLength,
     setReactDebugChannel,
-    shouldWaitOnAllReady,
     subresourceIntegrityManifest,
     supportsDynamicResponse,
     cacheComponents,
@@ -3615,11 +3614,9 @@ async function renderToStream(
         // embedded in the initial RSC payload so the client can cache
         // runtime-prefetchable content during hydration. This is enabled when
         // Partial Prefetching is on for the route, either per segment (a
-        // `prefetch` of 'partial', 'unstable_eager', or 'allow-runtime') or
-        // globally (the `partialPrefetching` config), or when the
-        // `cachedNavigations: 'allow-runtime'` flag forces it for every route.
+        // `prefetch` of 'partial' or 'unstable_eager') or globally (the
+        // `partialPrefetching` config).
         if (
-          cachedNavigations === 'allow-runtime' ||
           Boolean(renderOpts.partialPrefetching) ||
           (await anySegmentHasPartialPrefetchingEnabled(tree))
         ) {
@@ -3889,8 +3886,7 @@ async function renderToStream(
           tracingMetadata: tracingMetadata,
         })
 
-        const generateStaticHTML =
-          supportsDynamicResponse !== true || !!shouldWaitOnAllReady
+        const generateStaticHTML = supportsDynamicResponse !== true
 
         const appElement = (
           <App
@@ -4033,8 +4029,7 @@ async function renderToStream(
           tracingMetadata: tracingMetadata,
         })
 
-        const generateStaticHTML =
-          supportsDynamicResponse !== true || !!shouldWaitOnAllReady
+        const generateStaticHTML = supportsDynamicResponse !== true
 
         const appElement = (
           <App
@@ -4211,8 +4206,7 @@ async function renderToStream(
         }
 
         try {
-          const generateStaticHTML =
-            supportsDynamicResponse !== true || !!shouldWaitOnAllReady
+          const generateStaticHTML = supportsDynamicResponse !== true
 
           const { stream: errorHtmlStream, allReady: errorAllReady } =
             await workUnitAsyncStorage.run(
@@ -4310,8 +4304,7 @@ async function renderToStream(
         }
 
         try {
-          const generateStaticHTML =
-            supportsDynamicResponse !== true || !!shouldWaitOnAllReady
+          const generateStaticHTML = supportsDynamicResponse !== true
 
           const { stream: errorHtmlStream, allReady: errorAllReady } =
             await workUnitAsyncStorage.run(
@@ -4392,8 +4385,7 @@ interface SyncInterruptedStagedDevRender {
 interface StagedDevRenderArtifacts {
   readonly accumulatedChunks: AccumulatedStreamChunks
   readonly startTime: number
-  readonly staticStageEndTime: number
-  readonly runtimeStageEndTime: number
+  readonly stageEndTimes: StageEndTimes
 }
 
 /**
@@ -4528,37 +4520,44 @@ function runDevValidationInBackground(
         return
       }
 
-      return runInstantInsightsWithTracing(ctx, async () => {
+      return runInstantInsightsWithTracing(ctx, async (runSpan) => {
         // Read whether the streamed render errored only now that it has fully
         // settled.
         const devRenderDidError = getDevRenderDidError()
 
-        const lazyInputs = await prepareValidationInputs(
-          prefetchMode,
-          navigationKind,
-          result,
-          requestStore,
-          validationDebugChannel,
-          ctx,
-          prerenderResumeDataCache,
-          createRequestStore,
-          getPayload,
-          onError,
-          validationAbortSignal
-        )
+        const [instantInputs, staticInputs] = await runSpan(
+          AppRenderSpan.instantInsightsPrepareValidation,
+          'Prepare validation inputs',
+          async () => {
+            const lazyInputs = await prepareValidationInputs(
+              prefetchMode,
+              navigationKind,
+              result,
+              requestStore,
+              validationDebugChannel,
+              ctx,
+              prerenderResumeDataCache,
+              createRequestStore,
+              getPayload,
+              onError,
+              validationAbortSignal
+            )
 
-        // If we need to do multiple renders, do them in parallel.
-        // `runValidationInDev` currently needs `instantInputs` eagerly
-        // right before using `staticInputs` for static shell validation,
-        // so there's no point delaying one of the renders.
-        // We bail out (after logging an error during `resolveLazyDevValidationInputs`)
-        // if sync IO or invalid dynamic errors happen in either.
-        const [instantInputs, staticInputs] = await Promise.all([
-          lazyInputs.instantInputs
-            ? resolveLazyDevValidationInputs(lazyInputs.instantInputs, ctx)
-            : null,
-          resolveLazyDevValidationInputs(lazyInputs.staticInputs, ctx),
-        ])
+            // If we need to do multiple renders, do them in parallel.
+            // `runValidationInDev` currently needs `instantInputs` eagerly
+            // right before using `staticInputs` for static shell validation,
+            // so there's no point delaying one of the renders.
+            // We bail out (after logging an error during
+            // `resolveLazyDevValidationInputs`) if sync IO or invalid dynamic
+            // errors happen in either.
+            return Promise.all([
+              lazyInputs.instantInputs
+                ? resolveLazyDevValidationInputs(lazyInputs.instantInputs, ctx)
+                : null,
+              resolveLazyDevValidationInputs(lazyInputs.staticInputs, ctx),
+            ])
+          }
+        )
         if (
           instantInputs === VALIDATION_BAILOUT ||
           staticInputs === VALIDATION_BAILOUT
@@ -4573,74 +4572,84 @@ function runDevValidationInBackground(
           return
         }
 
-        // Hand the whole validation to the worker when one is installed. It runs
-        // on a worker thread (off the main thread), emits its own lifecycle
-        // markers, logs code frames on its piped stdio, and returns the overlay
-        // Flight bytes for the main thread to forward. The worker is absent when
-        // `experimental.devValidationWorker` is false, and validation runs
-        // in-process instead.
-        const devValidationWorker = getDevValidationWorker()
+        return runSpan(
+          AppRenderSpan.instantInsightsRunValidation,
+          'Run validation',
+          async () => {
+            // Hand the whole validation to the worker when one is installed. It
+            // runs on a worker thread (off the main thread), emits its own
+            // lifecycle markers, logs code frames on its piped stdio, and
+            // returns the overlay Flight bytes for the main thread to forward.
+            // The worker is absent when `experimental.devValidationWorker` is
+            // false, and validation runs in-process instead.
+            const devValidationWorker = getDevValidationWorker()
 
-        if (devValidationWorker) {
-          const snapshot = await buildDevValidationSnapshot(
-            ctx,
-            instantInputs,
-            staticInputs,
-            prefetchMode,
-            fallbackRouteParams,
-            devRenderDidError
-          )
-
-          const chunks = await devValidationWorker(
-            snapshot,
-            validationAbortSignal
-          )
-
-          // A newer navigation may have superseded this validation while the
-          // worker ran; don't surface stale insights for a page the user left.
-          if (chunks && !validationAbortSignal.aborted) {
-            const { sendErrorsToBrowser } = ctx.renderOpts
-            if (!sendErrorsToBrowser) {
-              throw new InvariantError(
-                'Expected `sendErrorsToBrowser` to be defined in renderOpts.'
-              )
-            }
-            sendErrorsToBrowser(
-              createNodeStreamFromChunks(chunks),
-              ctx.htmlRequestId
-            )
-          }
-        } else {
-          // In-process path, taken when `experimental.devValidationWorker` is
-          // false or no worker is installed (e.g. during a build). Validation
-          // computes the errors; the caller delivers them to the dev overlay.
-          // `runWithDevValidationLogging` encloses both the render and the
-          // delivery in the test-mode lifecycle markers so tests that assert the
-          // delivered error between `validation_start` and `validation_end`
-          // capture it.
-          await runWithDevValidationLogging(
-            ctx,
-            validationAbortSignal,
-            async () => {
-              const validationErrors = await runValidationInDev(
-                prefetchMode,
+            if (devValidationWorker) {
+              const snapshot = await buildDevValidationSnapshot(
+                ctx,
                 instantInputs,
                 staticInputs,
-                toValidationRenderContext(ctx),
+                prefetchMode,
                 fallbackRouteParams,
-                devRenderDidError,
+                devRenderDidError
+              )
+
+              const chunks = await devValidationWorker(
+                snapshot,
                 validationAbortSignal
               )
 
-              if (
-                validationErrors !== undefined &&
-                !validationAbortSignal.aborted
-              ) {
-                await logMessagesAndSendErrorsToBrowser(validationErrors, ctx)
+              // A newer navigation may have superseded this validation while
+              // the worker ran; don't surface stale insights for a page the user
+              // left.
+              if (chunks && !validationAbortSignal.aborted) {
+                const { sendErrorsToBrowser } = ctx.renderOpts
+                if (!sendErrorsToBrowser) {
+                  throw new InvariantError(
+                    'Expected `sendErrorsToBrowser` to be defined in renderOpts.'
+                  )
+                }
+                sendErrorsToBrowser(
+                  createNodeStreamFromChunks(chunks),
+                  ctx.htmlRequestId
+                )
               }
+            } else {
+              // In-process path, taken when `experimental.devValidationWorker`
+              // is false or no worker is installed (e.g. during a build).
+              // Validation computes the errors; the caller delivers them to the
+              // dev overlay. `runWithDevValidationLogging` encloses both the
+              // render and the delivery in the test-mode lifecycle markers so
+              // tests that assert the delivered error between
+              // `validation_start` and `validation_end` capture it.
+              await runWithDevValidationLogging(
+                ctx,
+                validationAbortSignal,
+                async () => {
+                  const validationErrors = await runValidationInDev(
+                    prefetchMode,
+                    instantInputs,
+                    staticInputs,
+                    toValidationRenderContext(ctx),
+                    fallbackRouteParams,
+                    devRenderDidError,
+                    validationAbortSignal
+                  )
+
+                  if (
+                    validationErrors !== undefined &&
+                    !validationAbortSignal.aborted
+                  ) {
+                    await logMessagesAndSendErrorsToBrowser(
+                      validationErrors,
+                      ctx
+                    )
+                  }
+                }
+              )
             }
-          )
-        }
+          }
+        )
       })
     })
     // The catch keeps a failed render, or anything thrown inside validation,
@@ -4660,12 +4669,44 @@ function runDevValidationInBackground(
     .finally(() => validationGeneration.finish())
 }
 
-async function runInstantInsightsWithTracing<T>(
-  ctx: AppRenderContext,
+type RunInstantInsightsSpan = <T>(
+  spanType: AppRenderSpan,
+  spanName: string,
+  fn: () => Promise<T>
+) => Promise<T>
+
+function runInstantInsightsSpan<T>(
+  spanType: AppRenderSpan,
+  spanName: string,
   fn: () => Promise<T>
 ): Promise<T> {
+  return traceLocalSpan(
+    {
+      name: spanName,
+      attributes: {
+        'next.span_category': 'nextjs',
+        'next.span_name': spanName,
+        'next.span_type': spanType,
+      },
+    },
+    fn
+  )
+}
+
+function runWithoutInstantInsightsSpan<T>(
+  _spanType: AppRenderSpan,
+  _spanName: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  return fn()
+}
+
+async function runInstantInsightsWithTracing<T>(
+  ctx: AppRenderContext,
+  fn: (runSpan: RunInstantInsightsSpan) => Promise<T>
+): Promise<T> {
   if (!isRequestInsightsEnabled()) {
-    return fn()
+    return fn(runWithoutInstantInsightsSpan)
   }
 
   return runWithRequestInsightsIdentity(
@@ -4675,29 +4716,20 @@ async function runInstantInsightsWithTracing<T>(
       htmlRequestId: ctx.htmlRequestId,
       url: ctx.url.href,
     },
-    () => {
-      const span = createLocalSpan({
-        name: 'Instant Insights',
-        attributes: {
-          'next.span_category': 'nextjs',
-          'next.span_name': 'Instant Insights',
-          'next.span_type': AppRenderSpan.instantInsights,
-          'next.route': ctx.pagePath,
+    () =>
+      traceLocalSpan(
+        {
+          name: 'Instant Insights',
+          parentSpan: null,
+          attributes: {
+            'next.span_category': 'nextjs',
+            'next.span_name': 'Instant Insights',
+            'next.span_type': AppRenderSpan.instantInsights,
+            'next.route': ctx.pagePath,
+          },
         },
-      })
-
-      return withLocalSpan(span, async () => {
-        try {
-          return await fn()
-        } catch (err) {
-          span.recordException(err as Error)
-          span.setStatus({ code: SpanStatusCode.ERROR })
-          throw err
-        } finally {
-          span.end()
-        }
-      })
-    }
+        () => fn(runInstantInsightsSpan)
+      )
   )
 }
 
@@ -4765,8 +4797,7 @@ async function prepareValidationInputs(
     inputsFromNavigation = {
       accumulatedChunks: result.outcome.accumulatedChunks,
       startTime: result.outcome.startTime,
-      staticStageEndTime: result.outcome.staticStageEndTime,
-      runtimeStageEndTime: result.outcome.runtimeStageEndTime,
+      stageEndTimes: result.outcome.stageEndTimes,
       requestStore,
       debugChannelClient: validationDebugChannel,
     }
@@ -5391,14 +5422,25 @@ async function streamStagedRenderInDev({
         ? { syncInterruptReason }
         : {
             startTime,
-            staticStageEndTime: stageController.getStaticStageEndTime(),
-            runtimeStageEndTime: stageController.getRuntimeStageEndTime(),
+            stageEndTimes: getStageEndTimes(stageController),
             accumulatedChunks,
           },
     }
   })
 
   return { stream, resultPromise }
+}
+
+function getStageEndTimes(
+  stageController: StagedRenderingController
+): StageEndTimes {
+  return {
+    [RenderStage.Static]: stageController.getStageEndTime(RenderStage.Static),
+    [RenderStage.ShellRuntime]: stageController.getStageEndTime(
+      RenderStage.ShellRuntime
+    ),
+    [RenderStage.Runtime]: stageController.getStageEndTime(RenderStage.Runtime),
+  }
 }
 
 async function renderWithWarmCachesForValidationInDev(
@@ -5487,8 +5529,7 @@ async function renderWithWarmCachesForValidationInDev(
   return {
     accumulatedChunks,
     startTime,
-    staticStageEndTime: stageController.getStaticStageEndTime(),
-    runtimeStageEndTime: stageController.getRuntimeStageEndTime(),
+    stageEndTimes: getStageEndTimes(stageController),
     requestStore,
     debugChannelClient: debugChannel?.clientSide.readable,
   }
@@ -5620,8 +5661,7 @@ async function prerenderWithWarmCachesForStaticValidationInDev(
   return {
     accumulatedChunks: collectedChunksByStage,
     startTime,
-    staticStageEndTime: stageController.getStaticStageEndTime(),
-    runtimeStageEndTime: stageController.getRuntimeStageEndTime(),
+    stageEndTimes: getStageEndTimes(stageController),
     requestStore,
     debugChannelClient: debugChannel?.clientSide.readable,
   }
@@ -6322,8 +6362,7 @@ function toDevValidationInputs(
   return {
     accumulatedChunks: serialized.accumulatedChunks,
     startTime: serialized.startTime,
-    staticStageEndTime: serialized.staticStageEndTime,
-    runtimeStageEndTime: serialized.runtimeStageEndTime,
+    stageEndTimes: serialized.stageEndTimes,
     requestStore,
     debugChannelClient: serialized.debugChunks
       ? createNodeStreamFromChunks(serialized.debugChunks)
@@ -6562,6 +6601,7 @@ async function runValidationInDev(
       inputs.accumulatedChunks,
       debugChunks,
       inputs.startTime,
+      inputs.stageEndTimes,
       rootParams,
       fallbackRouteParams,
       ctx,
@@ -6611,7 +6651,7 @@ async function validateStaticShell(
 
   const loaderTree = ComponentMod.routeModule.userland.loaderTree
 
-  const { accumulatedChunks, staticStageEndTime, runtimeStageEndTime } = inputs
+  const { accumulatedChunks, stageEndTimes } = inputs
   const { staticChunks, runtimeChunks, dynamicChunks } = accumulatedChunks
 
   const allowEmptyStaticShell =
@@ -6622,7 +6662,7 @@ async function validateStaticShell(
     runtimeChunks,
     dynamicChunks,
     debugChunks,
-    runtimeStageEndTime,
+    stageEndTimes[RenderStage.Runtime],
     rootParams,
     fallbackRouteParams,
     allowEmptyStaticShell,
@@ -6647,7 +6687,7 @@ async function validateStaticShell(
     staticChunks,
     dynamicChunks,
     debugChunks,
-    staticStageEndTime,
+    stageEndTimes[RenderStage.Static],
     rootParams,
     fallbackRouteParams,
     allowEmptyStaticShell,
@@ -7024,6 +7064,7 @@ async function validateInstantConfigs(
   accumulatedChunks: AccumulatedStreamChunks,
   debugChunks: null | Array<Uint8Array>,
   startTime: number,
+  stageEndTimes: StageEndTimes,
   rootParams: Params,
   fallbackRouteParams: OpaqueFallbackRouteParams | null,
   ctx: ValidationRenderContext,
@@ -7048,6 +7089,11 @@ async function validateInstantConfigs(
 
   debug?.('\nStarting depth-based instant validation...')
 
+  const prefetchKind =
+    prefetchMode === PrefetchingMode.Partial
+      ? ValidationPrefetchKind.Shell
+      : ValidationPrefetchKind.LegacySpeculative
+
   const loaderTree = ctx.componentMod.routeModule.userland.loaderTree
 
   const clientReferenceManifest = getClientReferenceManifest()
@@ -7059,11 +7105,8 @@ async function validateInstantConfigs(
     ? createNodeDebugChannel
     : createWebDebugChannel
 
-  const {
-    cache,
-    payload: initialRscPayload,
-    stageEndTimes,
-  } = await collectStagedSegmentData(
+  const { cache, payload: initialRscPayload } = await collectStagedSegmentData(
+    prefetchKind,
     ctx.componentMod,
     renderFlightStream,
     {
@@ -7074,6 +7117,7 @@ async function validateInstantConfigs(
     },
     debugChunks,
     startTime,
+    stageEndTimes,
     clientReferenceManifest,
     createDebugChannel
   )
@@ -7081,20 +7125,13 @@ async function validateInstantConfigs(
   const { implicitTags, nonce, workStore, isDebugChannelEnabled } = ctx
 
   async function validateAtDepth(
-    prefetchKind: ValidationPrefetchKind,
     depth: number,
     groupDepthForValidation: number
   ): Promise<null | NavigationValidationResult> {
-    return validateAtDepthImpl(
-      prefetchKind,
-      depth,
-      groupDepthForValidation,
-      null
-    )
+    return validateAtDepthImpl(depth, groupDepthForValidation, null)
   }
 
   async function validateAtDepthImpl(
-    prefetchKind: ValidationPrefetchKind,
     depth: number,
     groupDepthForValidation: number,
     previousBoundaryState: null | ValidationBoundaryTracking
@@ -7131,7 +7168,6 @@ async function validateInstantConfigs(
       extraChunksSignal,
       boundaryState,
       clientReferenceManifest,
-      stageEndTimes,
       useRuntimeStageForPartialSegments
     )
 
@@ -7342,7 +7378,6 @@ async function validateInstantConfigs(
       }
 
       const dynamicOnlyResult = await validateAtDepthImpl(
-        prefetchKind,
         depth,
         groupDepthForValidation,
         boundaryState
@@ -7365,11 +7400,6 @@ async function validateInstantConfigs(
   const maxDepth = groupDepthsByUrlDepth.length
 
   let impairedValidation: null | Error | AggregateError = null
-
-  const prefetchKind =
-    prefetchMode === PrefetchingMode.Partial
-      ? ValidationPrefetchKind.Shell
-      : ValidationPrefetchKind.LegacySpeculative
 
   for (let depth = maxDepth - 1; depth >= 0; depth--) {
     const maxGroupDepth = groupDepthsByUrlDepth[depth]
@@ -7394,11 +7424,7 @@ async function validateInstantConfigs(
         return []
       }
 
-      const result = await validateAtDepth(
-        prefetchKind,
-        depth,
-        currentGroupDepth
-      )
+      const result = await validateAtDepth(depth, currentGroupDepth)
 
       if (Array.isArray(result)) {
         const errors: Array<Error> = result
@@ -8041,6 +8067,7 @@ async function validateInstantConfigInBuildWithSample(
     )
 
     const accumulatedChunks = await accumulatedChunksPromise
+    const endTimes = getStageEndTimes(stageController)
     const debugChunks = null // TODO(instant-validation-build): support debugChannel
 
     // Missing sample errors take priority over everything else,
@@ -8094,6 +8121,7 @@ async function validateInstantConfigInBuildWithSample(
       accumulatedChunks,
       debugChunks,
       startTime,
+      endTimes,
       sampleRootParams,
       fallbackRouteParams,
       validationRenderCtx,
