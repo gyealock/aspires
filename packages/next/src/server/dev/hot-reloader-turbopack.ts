@@ -68,6 +68,7 @@ import {
   type ServerFields,
   type SetupOpts,
 } from '../lib/router-utils/setup-dev-bundler'
+import { deriveDevRouteState } from '../lib/router-utils/dev-route-state'
 import { TurbopackManifestLoader } from '../../shared/lib/turbopack/manifest-loader'
 import { findPagePathData } from './on-demand-entry-handler'
 import type { RouteDefinition } from '../route-definitions/route-definition'
@@ -789,6 +790,7 @@ export async function createHotReloaderTurbopack(
   // advancing there would both churn the hash without an edit and fail to
   // advance it at all when no client is connected.
   let hmrHash = 0
+  let previousRouteKeys: Set<string> | undefined
 
   // HACK: Defer sending `building` messages. Turbopack emits a compile pass for every
   // foreground-job cycle, including empty no-op recompiles scheduled by
@@ -1041,18 +1043,14 @@ export async function createHotReloaderTurbopack(
       }
 
       const routes = entrypoints.routes
-      const existingRoutes = [
-        ...currentEntrypoints.app.keys(),
-        ...currentEntrypoints.page.keys(),
-      ]
-      const newRoutes = [...routes.keys()]
-
-      const addedRoutes = newRoutes.filter(
-        (route) =>
-          !currentEntrypoints.app.has(route) &&
-          !currentEntrypoints.page.has(route)
-      )
-      const removedRoutes = existingRoutes.filter((route) => !routes.has(route))
+      const prevRouteKeys = previousRouteKeys
+      const addedRoutes = prevRouteKeys
+        ? [...routes.keys()].filter((route) => !prevRouteKeys.has(route))
+        : []
+      const removedRoutes = prevRouteKeys
+        ? [...prevRouteKeys].filter((route) => !routes.has(route))
+        : []
+      previousRouteKeys = new Set(routes.keys())
 
       await handleEntrypoints({
         entrypoints: entrypoints as any,
@@ -1089,6 +1087,34 @@ export async function createHotReloaderTurbopack(
           },
         },
       })
+
+      // Turbopack knows about a route before the file watcher does, so the
+      // router takes its route table from here. Otherwise it would announce a
+      // route it can't serve yet, and the browser would refetch too early and
+      // get a 404.
+      const routeState = deriveDevRouteState(routes, {
+        useFileSystemPublicRoutes: opts.nextConfig.useFileSystemPublicRoutes,
+        i18n: opts.nextConfig.i18n,
+      })
+
+      const { appFiles, pageFiles, nextDataRoutes } = opts.fsChecker
+      appFiles.clear()
+      pageFiles.clear()
+      for (const pathname of routeState.appFiles) {
+        appFiles.add(pathname)
+      }
+      for (const pathname of routeState.pageFiles) {
+        pageFiles.add(pathname)
+        nextDataRoutes.add(pathname)
+      }
+      opts.fsChecker.dynamicRoutes = routeState.dynamicRoutes
+
+      serverFields.appPathRoutes = routeState.appPathRoutes
+      await propagateServerField(
+        opts,
+        'appPathRoutes',
+        routeState.appPathRoutes
+      )
 
       // Reload matchers when the files have been compiled
       await propagateServerField(opts, 'reloadMatchers', undefined)
